@@ -2,6 +2,7 @@
 import hmac
 import html
 import json
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -16,7 +17,7 @@ from google.oauth2.service_account import Credentials
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 SHEET_NAME = "Apps"
 HEADERS = ["id", "name", "description", "category", "url", "icon",
-           "favorite", "created_at", "updated_at", "last_used_at"]
+           "favorite", "created_at", "updated_at", "last_used_at", "short_name"]
 # Category name -> accent colour for the icon tile and card edge
 CATEGORIES = {"Learning": "#2f9e73", "AI Tools": "#7c5ce0",
               "Productivity": "#2b7fd4", "Finance": "#c98a12",
@@ -36,6 +37,18 @@ st.html("""<style>
 .hub-desc {opacity: .75; font-size: .92rem; min-height: 2.8em; margin-top: .7rem;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   overflow: hidden;}
+.st-key-grid_tiles {display: grid !important; gap: .6rem;
+  grid-template-columns: repeat(auto-fill, minmax(6rem, 1fr));}
+.st-key-grid_tiles > div {width: 100% !important; min-width: 0;}
+[class*="st-key-tile_"] :is(div, span) {width: 100%; max-width: 100%; min-width: 0;}
+[class*="st-key-tile_"] :is(a, button) {display: flex; flex-direction: column;
+  justify-content: flex-start; width: 100%; height: 7.2rem;
+  padding: .6rem .3rem; border-radius: 18px;}
+[class*="st-key-tile_"] :is(a, button)::before {font-size: 2rem; line-height: 1.4;
+  white-space: nowrap;}
+[class*="st-key-tile_"] p {display: -webkit-box; -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical; overflow: hidden; white-space: normal !important;
+  overflow-wrap: anywhere; font-size: .8rem; line-height: 1.25; text-align: center;}
 </style>""")
 
 
@@ -56,10 +69,12 @@ def get_sheet():
     except gspread.WorksheetNotFound:
         ws = book.add_worksheet(SHEET_NAME, rows=100, cols=len(HEADERS))
     header = ws.row_values(1)
-    if not header:
+    if header[:len(HEADERS)] != HEADERS:
+        if header != HEADERS[:len(header)]:
+            raise ValueError(f"Row 1 of '{SHEET_NAME}' must be: {', '.join(HEADERS)}")
+        if ws.col_count < len(HEADERS):
+            ws.add_cols(len(HEADERS) - ws.col_count)
         ws.update(range_name="A1", values=[HEADERS])
-    elif header[:len(HEADERS)] != HEADERS:
-        raise ValueError(f"Row 1 of '{SHEET_NAME}' must be: {', '.join(HEADERS)}")
     return ws
 
 
@@ -195,6 +210,7 @@ def open_editor(app: dict | None = None):
     app = app or {}
     st.session_state.update(
         f_name=app.get("name", ""), f_url=app.get("url", ""),
+        f_short=app.get("short_name", ""),
         f_desc=app.get("description", ""), f_cat=app.get("category") or "Others",
         f_icon=app.get("icon") or "🚀", f_fav=app.get("favorite") == "TRUE",
         ai_requested=False)
@@ -227,6 +243,8 @@ def edit_dialog(app: dict):
         options.append(ss.f_cat)
     with st.form("app_form", border=False):
         name = st.text_input("Name", key="f_name", max_chars=60)
+        short = st.text_input("Short name (optional, for the grid)",
+                              key="f_short", max_chars=30)
         url = st.text_input("URL", key="f_url",
                             placeholder="https://your-app.streamlit.app")
         description = st.text_area("Description (or a few notes for AI)",
@@ -250,7 +268,7 @@ def edit_dialog(app: dict):
     elif not valid_url(url):
         st.error("Enter a valid web address, such as https://example.streamlit.app")
     else:
-        data = {"name": name, "url": url, "description": description.strip(),
+        data = {"name": name, "short_name": short.strip(), "url": url, "description": description.strip(),
                 "category": category, "icon": icon.strip() or "🚀",
                 "favorite": "TRUE" if favorite else "FALSE"}
         if app:
@@ -307,6 +325,24 @@ def grid(apps: list[dict]):
                 card(app)
 
 
+def tiles(apps: list[dict]):
+    """Phone-style home screen: icon on top, name on up to two lines."""
+    rules = []
+    for app in apps:
+        key = re.sub(r"[^A-Za-z0-9_-]", "-", app["id"])
+        icon = "".join(f"\\{ord(c):x} " for c in app["icon"] or "🚀")
+        color = CATEGORIES.get(app["category"], CATEGORIES["Others"])
+        button = f".st-key-tile_{key} :is(a, button)"
+        rules.append(f'{button} {{border-bottom: 3px solid {color}}}'
+                     f'{button}::before {{content: "{icon}"}}')
+    st.html(f"<style>{''.join(rules)}</style>")
+    with st.container(key="grid_tiles"):
+        for app in apps:
+            label = re.sub(r"([\\`*_\[\]:#$~<>])", r"\\\1",
+                           app["short_name"] or app["name"])
+            launch_button(app, label, "tile", width="stretch")
+
+
 # ---------- Page ----------
 def main():
     st.title("App Hub")
@@ -332,60 +368,57 @@ def main():
             st.rerun()
         st.stop()
 
-    with st.container(horizontal=True):
-        if st.session_state.get("unlocked"):
-            if st.button("Add app", type="primary", icon="➕"):
-                open_editor()
-            if st.button("Lock", icon="🔒"):
-                st.session_state.unlocked = False
-                st.rerun()
-        elif st.secrets.get("EDIT_PIN"):
-            if st.button("Unlock editing", icon="🔑"):
-                pin_dialog()
-        if st.button("Refresh", icon="🔄"):
-            load_apps.clear()
-            st.rerun()
+    for app in apps:
+        app["category"] = app["category"] or "Others"
 
-    if not st.secrets.get("EDIT_PIN"):
+    with st.container(horizontal=True):
+        manage = st.toggle("Manage", key="manage")
+        if manage:
+            if st.session_state.get("unlocked"):
+                if st.button("Add app", type="primary", icon="➕"):
+                    open_editor()
+                if st.button("Lock", icon="🔒"):
+                    st.session_state.unlocked = False
+                    st.rerun()
+            elif st.secrets.get("EDIT_PIN"):
+                if st.button("Unlock editing", icon="🔑"):
+                    pin_dialog()
+            if st.button("Refresh", icon="🔄"):
+                load_apps.clear()
+                st.rerun()
+    if manage and not st.secrets.get("EDIT_PIN"):
         st.caption("Editing is off. Add EDIT_PIN to secrets to turn it on.")
 
     query = st.text_input("Search", placeholder="Search apps",
                           label_visibility="collapsed").strip().lower()
-    view = st.segmented_control("View", ["All", "Favorites", "Recent"],
-                                default="All") or "All"
-    names = list(dict.fromkeys([*CATEGORIES, *(a["category"] or "Others" for a in apps)]))
-    chosen = st.pills("Categories", names, selection_mode="multi")
+    used = {a["category"] for a in apps}
+    names = [c for c in CATEGORIES if c in used] + sorted(used - set(CATEGORIES))
+    tab = st.pills("Tabs", ["All", "★ Favorites", "Recent", *names],
+                   default="All", label_visibility="collapsed") or "All"
 
-    for app in apps:
-        app["category"] = app["category"] or "Others"
-    shown = [a for a in apps
-             if query in f"{a['name']} {a['description']} {a['category']}".lower()
-             and (not chosen or a["category"] in chosen)
-             and (view != "Favorites" or a["favorite"] == "TRUE")]
-    recent = sorted((a for a in shown if a["last_used_at"]),
-                    key=lambda a: a["last_used_at"], reverse=True)
+    if query:  # search covers every tab
+        shown = [a for a in apps if query in
+                 f"{a['name']} {a['short_name']} {a['description']} {a['category']}".lower()]
+    elif tab == "★ Favorites":
+        shown = [a for a in apps if a["favorite"] == "TRUE"]
+    elif tab == "Recent":
+        shown = [a for a in apps if a["last_used_at"]]
+    else:
+        shown = [a for a in apps if tab in ("All", a["category"])]
+
+    if tab == "Recent" and not query:
+        shown = sorted(shown, key=lambda a: a["last_used_at"], reverse=True)[:9]
+    else:  # favorites first, then alphabetical
+        shown = sorted(shown, key=lambda a: (a["favorite"] != "TRUE", a["name"].lower()))
 
     if not apps:
-        st.info("No apps yet. Unlock editing, then press **Add app**.")
-    elif view == "Recent":
-        if recent:
-            grid(recent[:9])
-        else:
-            st.info("No recently used apps match. Open an app and it appears here.")
+        st.info("No apps yet. Turn on **Manage**, unlock editing, then press **Add app**.")
     elif not shown:
-        st.info("No apps match. Clear the search or filters, or star an app.")
+        st.info("Nothing here yet. Try another tab or search.")
+    elif manage:
+        grid(shown)
     else:
-        if view == "All" and recent and not query and not chosen:
-            st.subheader("Recently used")
-            with st.container(horizontal=True):
-                for app in recent[:5]:
-                    launch_button(app, f"{app['icon']} {app['name']}", "recent")
-        for category in names:
-            group = sorted((a for a in shown if a["category"] == category),
-                           key=lambda a: a["name"].lower())
-            if group:
-                st.subheader(category)
-                grid(group)
+        tiles(shown)
 
 
 main()
