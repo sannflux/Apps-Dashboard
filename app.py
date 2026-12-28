@@ -11,7 +11,8 @@ import uuid
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
+from zoneinfo import ZoneInfo
 
 import gspread
 import streamlit as st
@@ -23,7 +24,9 @@ from PIL import Image
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 SHEET_NAME = "Apps"
 HEADERS = ["id", "name", "description", "category", "url", "icon",
-           "favorite", "created_at", "updated_at", "last_used_at", "short_name", "logo", "position"]
+           "favorite", "created_at", "updated_at", "last_used_at", "short_name", "logo", "position", "folder"]
+# Icon size: column width, icon size, tile height (rem)
+SIZES = {"Small": (4.5, 1.6, 6), "Medium": (6, 2, 7.2), "Large": (8, 2.7, 8.6)}
 # Category name -> accent colour for the icon tile and card edge
 CATEGORIES = {"Learning": "#2f9e73", "AI Tools": "#7c5ce0",
               "Productivity": "#2b7fd4", "Finance": "#c98a12",
@@ -43,9 +46,9 @@ st.html("""<style>
 .hub-desc {opacity: .75; font-size: .92rem; min-height: 2.8em; margin-top: .7rem;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   overflow: hidden;}
-.st-key-grid_tiles {display: grid !important; gap: .6rem;
+[class*="st-key-grid_tiles"] {display: grid !important; gap: .6rem;
   grid-template-columns: repeat(auto-fill, minmax(6rem, 1fr));}
-.st-key-grid_tiles > div {width: 100% !important; min-width: 0;}
+[class*="st-key-grid_tiles"] > div {width: 100% !important; min-width: 0;}
 [class*="st-key-tile_"] :is(div, span) {width: 100%; max-width: 100%; min-width: 0;}
 [class*="st-key-tile_"] :is(a, button) {display: flex; flex-direction: column;
   justify-content: flex-start; width: 100%; height: 7.2rem;
@@ -61,10 +64,15 @@ st.html("""<style>
 def apply_background() -> bool:
     """Use static/background.jpg (or png, webp) from the repo, if present."""
     folder = Path(__file__).parent / "static"
-    photo = next((f for f in sorted(folder.glob("background.*"))
-                  if f.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")), None)
-    if photo is None:
+    photos = [f for f in sorted(folder.glob("background*"))
+              if f.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")]
+    if not photos:
         return False
+    try:  # change at your local midnight
+        today = datetime.now(ZoneInfo(st.context.timezone)).date()
+    except Exception:
+        today = datetime.now(timezone.utc).date()
+    photo = photos[today.toordinal() % len(photos)]
     url = f"app/static/{photo.name}?v={int(photo.stat().st_mtime)}"
     st.html(f"""<style>
 .stApp {{background: linear-gradient(rgba(10,12,20,.4), rgba(10,12,20,.7)),
@@ -328,7 +336,8 @@ def open_editor(app: dict | None = None):
         f_desc=app.get("description", ""), f_cat=app.get("category") or "Others",
         f_icon=app.get("icon") or "🚀", f_fav=app.get("favorite") == "TRUE",
         f_logo=app.get("logo", ""), f_nologo=False,
-        ai_requested=False, site_requested=False)
+        ai_requested=False, site_requested=False,
+        f_folder=app.get("folder") or None, dup_ok="")
     edit_dialog(app)
 
 
@@ -389,6 +398,11 @@ def edit_dialog(app: dict):
         description = st.text_area("Description (or a few notes for AI)",
                                    key="f_desc", max_chars=200)
         category = st.selectbox("Category", options, key="f_cat")
+        folder = st.selectbox(
+            "Folder (pick one or type a new name)",
+            sorted({a["folder"] for a in load_apps() if a["folder"]}),
+            index=None, key="f_folder", placeholder="No folder",
+            accept_new_options=True)
         icon = st.text_input("Icon (one emoji)", key="f_icon", max_chars=8)
         upload = st.file_uploader("Logo (replaces the emoji)",
                                   type=["png", "jpg", "jpeg", "webp", "ico"],
@@ -415,6 +429,17 @@ def edit_dialog(app: dict):
     elif not valid_url(url):
         st.error("Enter a valid web address, such as https://example.streamlit.app")
     else:
+        def address(link):
+            parts = urlparse(link)
+            return parts.netloc.lower(), parts.path.rstrip("/"), parts.query
+
+        twin = next((a for a in load_apps() if a["id"] != app.get("id")
+                     and address(a["url"]) == address(url)), None)
+        if twin and ss.dup_ok != url:
+            ss.dup_ok = url
+            st.warning(f"“{twin['name']}” already uses this URL. "
+                       "Press Save app again to keep both.")
+            return
         logo = ss.f_logo
         if upload:
             try:
@@ -422,7 +447,7 @@ def edit_dialog(app: dict):
             except Exception:
                 st.error("That image could not be read. Try a PNG or JPG.")
                 return
-        data = {"logo": "" if no_logo else logo, "name": name, "short_name": short.strip(), "url": url, "description": description.strip(),
+        data = {"folder": (folder or "").strip()[:30], "logo": "" if no_logo else logo, "name": name, "short_name": short.strip(), "url": url, "description": description.strip(),
                 "category": category, "icon": icon.strip() or "🚀",
                 "favorite": "TRUE" if favorite else "FALSE"}
         if app:
@@ -455,7 +480,7 @@ def card(app: dict, order: list | None, before: str | None, after: str | None):
     with st.container(border=True, key=f"card_{app['id']}"):
         st.html(f"""<div class="hub-head">
 <div class="hub-icon" style="background:{color}2b;border-bottom:3px solid {color}">{picture}</div>
-<div><div class="hub-name">{esc['name']}</div><div class="hub-cat">{esc['category']}</div></div>
+<div><div class="hub-name">{esc['name']}</div><div class="hub-cat">{esc['category']} {'📁 ' + esc['folder'] if esc['folder'] else ''}</div></div>
 </div><div class="hub-desc">{esc['description']}</div>""")
         if not valid_url(app["url"]):
             st.caption("⚠️ Invalid URL. Edit this app to fix it.")
@@ -493,28 +518,83 @@ def grid(apps: list[dict], order: list | None):
                      apps[i + 1]["id"] if i + 1 < len(apps) else None)
 
 
-def tiles(apps: list[dict]):
-    """Phone-style home screen: icon on top, name on up to two lines."""
-    rules = []
+def plain(text: str) -> str:
+    return re.sub(r"([\\`*_\[\]:#$~<>])", r"\\\1", text)
+
+
+def folder_key(name: str) -> str:
+    return "folder_" + name.encode().hex()
+
+
+def folder_preview(apps: list[dict]) -> str:
+    """A 2x2 picture of the first four icons, like a phone folder."""
+    cells = []
+    for n, app in enumerate(apps[:4]):
+        x, y = 6 + 30 * (n % 2), 6 + 30 * (n // 2)
+        logo = safe_logo(app["logo"])
+        cells.append(
+            f'<image href="{logo}" x="{x}" y="{y}" width="24" height="24"/>' if logo
+            else f'<text x="{x + 12}" y="{y + 20}" font-size="20" text-anchor="middle">'
+                 f'{html.escape(app["icon"] or "🚀")}</text>')
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 66 66">'
+           '<rect width="66" height="66" rx="16" fill="#999" fill-opacity=".35"/>'
+           + "".join(cells) + "</svg>")
+    return "data:image/svg+xml," + quote(svg)
+
+
+def tile_styles(apps: list[dict], size: str):
+    """All tile CSS in one place, including apps inside folders."""
+    column, icon_size, height = SIZES[size]
+    box = icon_size * 1.4
+    every = '[class*="st-key-tile_"] :is(a, button)'
+    rules = [f'[class*="st-key-grid_tiles"] {{grid-template-columns: '
+             f'repeat(auto-fill, minmax({column}rem, 1fr))}}',
+             f'{every} {{height: {height}rem}}',
+             f'{every}::before {{font-size: {icon_size}rem}}']
+    picture = (f'content: ""; width: {box}rem; height: {box}rem; flex: none; '
+               'align-self: center; margin-bottom: .3rem; background: ')
     for app in apps:
         key = re.sub(r"[^A-Za-z0-9_-]", "-", app["id"])
-        icon = "".join(f"\\{ord(c):x} " for c in app["icon"] or "🚀")
         color = CATEGORIES.get(app["category"], CATEGORIES["Others"])
         button = f".st-key-tile_{key} :is(a, button)"
-        rules.append(f'{button} {{border-bottom: 3px solid {color}}}'
-                     f'{button}::before {{content: "{icon}"}}')
+        rules.append(f"{button} {{border-bottom: 3px solid {color}}}")
         logo = safe_logo(app["logo"])
-        if logo:  # picture instead of emoji
-            rules.append(f'{button}::before {{content: ""; width: 2.8rem; '
-                         'height: 2.8rem; flex: none; align-self: center; '
-                         'margin-bottom: .3rem; '
-                         f'background: url("{logo}") center / contain no-repeat}}')
+        if logo:
+            rules.append(f'{button}::before {{{picture}url("{logo}") center / contain no-repeat}}')
+        else:
+            icon = "".join(f"\\{ord(c):x} " for c in app["icon"] or "🚀")
+            rules.append(f'{button}::before {{content: "{icon}"}}')
+    for name in {a["folder"] for a in apps if a["folder"]}:
+        members = sorted((a for a in apps if a["folder"] == name), key=order_key)
+        rules.append(f'.st-key-tile_{folder_key(name)} button::before '
+                     f'{{{picture}url("{folder_preview(members)}") center / contain no-repeat}}')
     st.html(f"<style>{''.join(rules)}</style>")
-    with st.container(key="grid_tiles"):
+
+
+def tiles(apps: list[dict], key: str = "grid_tiles", folders: bool = False):
+    """Phone-style home screen. A folder sits where its first app would be."""
+    seen = set()
+    with st.container(key=key):
         for app in apps:
-            label = re.sub(r"([\\`*_\[\]:#$~<>])", r"\\\1",
-                           app["short_name"] or app["name"])
-            launch_button(app, label, "tile", width="stretch")
+            name = app["folder"]
+            if not (folders and name):
+                launch_button(app, plain(app["short_name"] or app["name"]),
+                              "tile", width="stretch")
+            elif name not in seen:
+                seen.add(name)
+                if st.button(plain(name), key=f"tile_{folder_key(name)}", width="stretch"):
+                    folder_dialog(name, [a for a in apps if a["folder"] == name])
+
+
+@st.dialog("📁 Folder")
+def folder_dialog(name: str, apps: list[dict]):
+    st.markdown(f"**{plain(name)}**")
+    tiles(apps, "grid_tiles_folder")
+
+
+def set_size():
+    if st.session_state.size_pick:
+        st.query_params["size"] = st.session_state.size_pick
 
 
 # ---------- Page ----------
@@ -567,6 +647,12 @@ def main():
     if manage and not (has_photo and st.get_option("server.enableStaticServing")):
         st.caption("Background needs static/background.jpg and .streamlit/config.toml.")
 
+    size = st.query_params.get("size")
+    size = size if size in SIZES else "Medium"
+    if manage:
+        st.segmented_control("Icon size", list(SIZES), default=size,
+                             key="size_pick", on_change=set_size)
+
     query = st.text_input("Search", placeholder="Search apps",
                           label_visibility="collapsed").strip().lower()
     used = {a["category"] for a in apps}
@@ -597,7 +683,8 @@ def main():
         recent = tab == "Recent" and not query  # sorted by time, not movable
         grid(shown, None if recent else [a["id"] for a in sorted(apps, key=order_key)])
     else:
-        tiles(shown)
+        tile_styles(apps, size)
+        tiles(shown, folders=tab == "All" and not query)
 
 
 main()
