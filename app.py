@@ -10,6 +10,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from html.parser import HTMLParser
+from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import gspread
@@ -22,7 +23,7 @@ from PIL import Image
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 SHEET_NAME = "Apps"
 HEADERS = ["id", "name", "description", "category", "url", "icon",
-           "favorite", "created_at", "updated_at", "last_used_at", "short_name", "logo"]
+           "favorite", "created_at", "updated_at", "last_used_at", "short_name", "logo", "position"]
 # Category name -> accent colour for the icon tile and card edge
 CATEGORIES = {"Learning": "#2f9e73", "AI Tools": "#7c5ce0",
               "Productivity": "#2b7fd4", "Finance": "#c98a12",
@@ -55,6 +56,24 @@ st.html("""<style>
   -webkit-box-orient: vertical; overflow: hidden; white-space: normal !important;
   overflow-wrap: anywhere; font-size: .8rem; line-height: 1.25; text-align: center;}
 </style>""")
+
+
+def apply_background() -> bool:
+    """Use static/background.jpg (or png, webp) from the repo, if present."""
+    folder = Path(__file__).parent / "static"
+    photo = next((f for f in sorted(folder.glob("background.*"))
+                  if f.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")), None)
+    if photo is None:
+        return False
+    url = f"app/static/{photo.name}?v={int(photo.stat().st_mtime)}"
+    st.html(f"""<style>
+.stApp {{background: linear-gradient(rgba(10,12,20,.4), rgba(10,12,20,.7)),
+  url("{url}") center / cover no-repeat;}}
+[data-testid="stHeader"] {{background: transparent;}}
+[class*="st-key-card_"], [class*="st-key-tile_"] :is(a, button) {{
+  background: rgba(14,17,23,.6); backdrop-filter: blur(8px);}}
+</style>""")
+    return True
 
 
 # ---------- Google Sheets ----------
@@ -119,6 +138,23 @@ def delete_app(app_id: str):
     ws.delete_rows(find_row(ws, app_id))
 
 
+def reorder(ids: list[str]):
+    """Write every app's position in one batch request."""
+    ws = get_sheet()
+    rows = ws.col_values(1)
+    column = HEADERS.index("position") + 1
+    ws.batch_update([
+        {"range": gspread.utils.rowcol_to_a1(rows.index(i) + 1, column),
+         "values": [[str(n)]]}
+        for n, i in enumerate(ids, 1) if i in rows])
+
+
+def order_key(app: dict):
+    """Your order first; apps not yet arranged go last."""
+    position = int(app["position"]) if app["position"].isdigit() else 10**6
+    return position, app["favorite"] != "TRUE", app["name"].lower()
+
+
 # ---------- Helpers ----------
 def explain(error: Exception) -> str:
     if isinstance(error, PermissionError):
@@ -147,7 +183,10 @@ def save(action, *args):
 def mark_used(app_id: str):
     """Callback for launch buttons. A failure must not block the launch."""
     try:
-        update_app(app_id, {"last_used_at": now()})
+        ws = get_sheet()
+        cell = gspread.utils.rowcol_to_a1(
+            find_row(ws, app_id), HEADERS.index("last_used_at") + 1)
+        ws.update(range_name=cell, values=[[now()]])  # one cell only
         load_apps.clear()
     except Exception as error:
         st.toast(f"Recent list not saved. {explain(error)}")
@@ -407,7 +446,7 @@ def launch_button(app: dict, label: str, prefix: str, **style):
                    args=(app["id"],), **style)
 
 
-def card(app: dict):
+def card(app: dict, order: list | None, before: str | None, after: str | None):
     color = CATEGORIES.get(app["category"], CATEGORIES["Others"])
     esc = {k: html.escape(v) for k, v in app.items()}
     logo = safe_logo(app["logo"])
@@ -424,6 +463,15 @@ def card(app: dict):
         if not st.session_state.get("unlocked"):
             return
         with st.container(horizontal=True):
+            moves = (("↑", "up", before, "Move earlier"),
+                     ("↓", "down", after, "Move later"))
+            for label, key, other, tip in moves if order else ():
+                if st.button(label, key=f"{key}_{app['id']}", help=tip,
+                             disabled=other is None):
+                    ids = order.copy()
+                    i, j = ids.index(app["id"]), ids.index(other)
+                    ids[i], ids[j] = ids[j], ids[i]
+                    save(reorder, ids)
             is_fav = app["favorite"] == "TRUE"
             if st.button("★" if is_fav else "☆", key=f"fav_{app['id']}",
                          help="Remove favorite" if is_fav else "Add favorite"):
@@ -435,12 +483,14 @@ def card(app: dict):
                 delete_dialog(app)
 
 
-def grid(apps: list[dict]):
+def grid(apps: list[dict], order: list | None):
     """Three columns on desktop; Streamlit stacks them on phones."""
     for start in range(0, len(apps), 3):
-        for column, app in zip(st.columns(3), apps[start:start + 3]):
+        for i, column in zip(range(start, len(apps)), st.columns(3)):
             with column:
-                card(app)
+                card(apps[i], order,
+                     apps[i - 1]["id"] if i > 0 else None,
+                     apps[i + 1]["id"] if i + 1 < len(apps) else None)
 
 
 def tiles(apps: list[dict]):
@@ -469,6 +519,7 @@ def tiles(apps: list[dict]):
 
 # ---------- Page ----------
 def main():
+    has_photo = apply_background()
     st.title("App Hub")
 
     try:
@@ -513,6 +564,9 @@ def main():
     if manage and not st.secrets.get("EDIT_PIN"):
         st.caption("Editing is off. Add EDIT_PIN to secrets to turn it on.")
 
+    if manage and not (has_photo and st.get_option("server.enableStaticServing")):
+        st.caption("Background needs static/background.jpg and .streamlit/config.toml.")
+
     query = st.text_input("Search", placeholder="Search apps",
                           label_visibility="collapsed").strip().lower()
     used = {a["category"] for a in apps}
@@ -532,15 +586,16 @@ def main():
 
     if tab == "Recent" and not query:
         shown = sorted(shown, key=lambda a: a["last_used_at"], reverse=True)[:9]
-    else:  # favorites first, then alphabetical
-        shown = sorted(shown, key=lambda a: (a["favorite"] != "TRUE", a["name"].lower()))
+    else:
+        shown = sorted(shown, key=order_key)
 
     if not apps:
         st.info("No apps yet. Turn on **Manage**, unlock editing, then press **Add app**.")
     elif not shown:
         st.info("Nothing here yet. Try another tab or search.")
     elif manage:
-        grid(shown)
+        recent = tab == "Recent" and not query  # sorted by time, not movable
+        grid(shown, None if recent else [a["id"] for a in sorted(apps, key=order_key)])
     else:
         tiles(shown)
 
