@@ -1,23 +1,28 @@
 """App Hub: a launcher for your Streamlit apps, stored in Google Sheets."""
+import base64
 import hmac
 import html
+import io
 import json
 import re
 import time
+import urllib.request
 import uuid
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse
 
 import gspread
 import streamlit as st
 from google import genai
 from google.genai import types
 from google.oauth2.service_account import Credentials
+from PIL import Image
 
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 SHEET_NAME = "Apps"
 HEADERS = ["id", "name", "description", "category", "url", "icon",
-           "favorite", "created_at", "updated_at", "last_used_at", "short_name"]
+           "favorite", "created_at", "updated_at", "last_used_at", "short_name", "logo"]
 # Category name -> accent colour for the icon tile and card edge
 CATEGORIES = {"Learning": "#2f9e73", "AI Tools": "#7c5ce0",
               "Productivity": "#2b7fd4", "Finance": "#c98a12",
@@ -158,6 +163,76 @@ def valid_url(url: str) -> bool:
             and ("." in host or host == "localhost"))
 
 
+# ---------- Site name and logo ----------
+class SiteParser(HTMLParser):
+    """Collect the page title, site name and icon links."""
+    def __init__(self):
+        super().__init__()
+        self.title, self.site_name, self.icons = "", "", []
+        self.in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: v or "" for k, v in attrs}
+        rel = a.get("rel", "").lower()
+        if tag == "title" and not self.title:
+            self.in_title = True
+        elif tag == "meta" and a.get("property", "").lower() == "og:site_name":
+            self.site_name = a.get("content", "")
+        elif tag == "link" and "icon" in rel and a.get("href"):
+            # apple-touch-icon is usually the sharpest, so try it first
+            self.icons.insert(0 if "apple" in rel else len(self.icons), a["href"])
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title += data
+
+
+def fetch(url: str) -> tuple[bytes, str]:
+    if urlparse(url).scheme not in ("http", "https", "data"):
+        raise ValueError("Unsupported address")
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0 (compatible; AppHub)"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return response.read(2_000_000), response.geturl()
+
+
+def to_logo(raw: bytes) -> str:
+    """Shrink an image to a small PNG that fits in one sheet cell."""
+    image = Image.open(io.BytesIO(raw)).convert("RGBA")
+    image.thumbnail((96, 96))
+    out = io.BytesIO()
+    image.save(out, "PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(out.getvalue()).decode()
+
+
+def safe_logo(value: str) -> str:
+    ok = re.fullmatch(r"data:image/png;base64,[A-Za-z0-9+/=]+", value or "")
+    return value if ok else ""
+
+
+def site_details(url: str) -> tuple[str, str, str]:
+    """Return (name, logo, note) for a web address."""
+    host = urlparse(url).hostname or ""
+    if host.endswith(".streamlit.app"):
+        name = host.removesuffix(".streamlit.app").replace("-", " ").title()
+        return name, "", ("Streamlit apps don't share their name or icon, so the "
+                          "name comes from the address. Upload a logo below.")
+    page, final_url = fetch(url)
+    parser = SiteParser()
+    parser.feed(page.decode("utf-8", "replace"))
+    name = parser.site_name.strip() or re.split(r" [|–—·-] ", parser.title.strip())[0]
+    for href in [*parser.icons, "/favicon.ico"]:
+        try:
+            return name, to_logo(fetch(urljoin(final_url, href))[0]), ""
+        except Exception:
+            continue  # SVG or broken icon: try the next one
+    return name, "", "No usable logo found. Upload one below."
+
+
 # ---------- AI autofill ----------
 def suggest(name: str, notes: str, url: str) -> dict:
     """Ask Gemini for a card description, category and icon."""
@@ -213,12 +288,17 @@ def open_editor(app: dict | None = None):
         f_short=app.get("short_name", ""),
         f_desc=app.get("description", ""), f_cat=app.get("category") or "Others",
         f_icon=app.get("icon") or "🚀", f_fav=app.get("favorite") == "TRUE",
-        ai_requested=False)
+        f_logo=app.get("logo", ""), f_nologo=False,
+        ai_requested=False, site_requested=False)
     edit_dialog(app)
 
 
 def request_ai():
     st.session_state.ai_requested = True
+
+
+def request_site():
+    st.session_state.site_requested = True
 
 
 @st.dialog("App details")
@@ -238,6 +318,26 @@ def edit_dialog(app: dict):
             except Exception as error:
                 st.error(f"Autofill failed. {explain(error)}")
 
+    if ss.get("site_requested"):
+        ss.site_requested = False
+        link = ss.f_url.strip()
+        if link and "://" not in link:
+            link = "https://" + link
+        if not valid_url(link):
+            st.warning("Enter the URL first.")
+        else:
+            try:
+                with st.spinner("Reading the site…"):
+                    found_name, found_logo, note = site_details(link)
+                if found_name:
+                    ss.f_name = found_name[:60]
+                if found_logo:
+                    ss.f_logo, ss.f_nologo = found_logo, False
+                if note:
+                    st.info(note)
+            except Exception as error:
+                st.error(f"Could not read the site. {explain(error)}")
+
     options = list(CATEGORIES)
     if ss.f_cat not in options:
         options.append(ss.f_cat)
@@ -251,8 +351,16 @@ def edit_dialog(app: dict):
                                    key="f_desc", max_chars=200)
         category = st.selectbox("Category", options, key="f_cat")
         icon = st.text_input("Icon (one emoji)", key="f_icon", max_chars=8)
+        upload = st.file_uploader("Logo (replaces the emoji)",
+                                  type=["png", "jpg", "jpeg", "webp", "ico"],
+                                  key=f"f_upload_{app.get('id', 'new')}")
+        if safe_logo(ss.f_logo):
+            st.html(f'<img src="{ss.f_logo}" width="64" alt="Current logo">')
+        no_logo = st.checkbox("Remove logo", key="f_nologo")
         favorite = st.checkbox("Favorite", key="f_fav")
         submitted = st.form_submit_button("Save app", type="primary", width="stretch")
+        st.form_submit_button("🌐 Get name & logo", on_click=request_site,
+                              width="stretch")
         if st.secrets.get("GEMINI_API_KEY"):
             st.form_submit_button("✨ Autofill with AI", on_click=request_ai,
                                   width="stretch")
@@ -268,7 +376,14 @@ def edit_dialog(app: dict):
     elif not valid_url(url):
         st.error("Enter a valid web address, such as https://example.streamlit.app")
     else:
-        data = {"name": name, "short_name": short.strip(), "url": url, "description": description.strip(),
+        logo = ss.f_logo
+        if upload:
+            try:
+                logo = to_logo(upload.getvalue())
+            except Exception:
+                st.error("That image could not be read. Try a PNG or JPG.")
+                return
+        data = {"logo": "" if no_logo else logo, "name": name, "short_name": short.strip(), "url": url, "description": description.strip(),
                 "category": category, "icon": icon.strip() or "🚀",
                 "favorite": "TRUE" if favorite else "FALSE"}
         if app:
@@ -295,9 +410,12 @@ def launch_button(app: dict, label: str, prefix: str, **style):
 def card(app: dict):
     color = CATEGORIES.get(app["category"], CATEGORIES["Others"])
     esc = {k: html.escape(v) for k, v in app.items()}
+    logo = safe_logo(app["logo"])
+    picture = (f'<img src="{logo}" alt="" style="width:2.4rem;height:2.4rem;'
+               'object-fit:contain">' if logo else esc["icon"] or "🚀")
     with st.container(border=True, key=f"card_{app['id']}"):
         st.html(f"""<div class="hub-head">
-<div class="hub-icon" style="background:{color}2b;border-bottom:3px solid {color}">{esc['icon'] or '🚀'}</div>
+<div class="hub-icon" style="background:{color}2b;border-bottom:3px solid {color}">{picture}</div>
 <div><div class="hub-name">{esc['name']}</div><div class="hub-cat">{esc['category']}</div></div>
 </div><div class="hub-desc">{esc['description']}</div>""")
         if not valid_url(app["url"]):
@@ -335,6 +453,12 @@ def tiles(apps: list[dict]):
         button = f".st-key-tile_{key} :is(a, button)"
         rules.append(f'{button} {{border-bottom: 3px solid {color}}}'
                      f'{button}::before {{content: "{icon}"}}')
+        logo = safe_logo(app["logo"])
+        if logo:  # picture instead of emoji
+            rules.append(f'{button}::before {{content: ""; width: 2.8rem; '
+                         'height: 2.8rem; flex: none; align-self: center; '
+                         'margin-bottom: .3rem; '
+                         f'background: url("{logo}") center / contain no-repeat}}')
     st.html(f"<style>{''.join(rules)}</style>")
     with st.container(key="grid_tiles"):
         for app in apps:
